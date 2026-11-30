@@ -26,19 +26,28 @@ Method, from the bounty brief (RULES.txt):
     a series with too few active readings, is insufficient, not a
     change and not ``no_change``.
   * The onset is the first reading where a sustained upward shift
-    begins: the median of the next 5 active readings is at least 1.6x
-    the median of the previous 5, the shift persists for at least the
-    next 10 readings, and the level reached is at least 1.6x the
-    starting baseline.  The onset is then walked back to the first
-    reading at least 1.2x the baseline whose following readings stay
-    above 1.2x, so a gradual rise is dated at its start.
+    begins.  Two detectors are used.  (1) Abrupt step: one reading
+    jumps at least 8% over the previous reading, the median of the
+    next 5 readings is at least 10% above the median of the previous
+    5, and both sides are flat (at least 4 of 5 readings within 15%
+    of their side's median).  This catches small steps such as a
+    1.05 -> 1.20 level shift, which a gradual drift never shows.
+    (2) Sustained shift: the median of the next 5 active readings is
+    at least 1.6x the median of the previous 5 and at least 1.6x the
+    starting baseline, and the shift persists for the next 10
+    readings.  The onset is then walked back only through readings
+    that are already at least half the level reached at the
+    detection point, so a gradual rise is dated at its start without
+    walking back through an unrelated earlier elevation.
   * A shift to a level that was already present at the start of the
     series is a recurring operating level, not a change.
   * After the onset: if the values rise to a peak at least 2x the
-    baseline and then fall back to within 1.4x of the baseline, the
-    label is ``spike_recovery``; if the values settle into a flat
-    plateau at least 1.5x the baseline, it is ``step_stable``;
-    otherwise the baseline keeps rising and it is
+    baseline and the low half of the last 10 readings falls back to
+    within 1.4x of the baseline, the label is ``spike_recovery``;
+    if the median of the last third of the post-onset readings is at
+    least 1.5x the baseline but no more than 1.25x the median of the
+    first third, the values settled into a plateau and the label is
+    ``step_stable``; otherwise the baseline keeps rising and it is
     ``sustained_rise``.
   * With no confirmed change and enough active readings, the label
     is ``no_change`` (including negligible drift and recurring
@@ -80,6 +89,12 @@ def _window_median(vs, start, stop):
     return _median(vs[max(0, start):stop])
 
 
+def _flat(vs, med):
+    if med <= 0:
+        return False
+    return sum(1 for v in vs if abs(v - med) <= 0.15 * med) >= 4
+
+
 def _find_onset(ts, vs):
     m = len(vs)
     if m < 15:
@@ -87,6 +102,18 @@ def _find_onset(ts, vs):
     baseline = _median(vs[:5])
     if baseline <= 0:
         return None
+    for i in range(1, m - 4):
+        pre = _window_median(vs, i - 5, i)
+        post = _window_median(vs, i, i + 5)
+        if pre <= 0 or post < 1.10 * pre:
+            continue
+        if vs[i] < 1.08 * vs[i - 1]:
+            continue
+        if not _flat(vs[max(0, i - 5):i], pre):
+            continue
+        if not _flat(vs[i:i + 5], post):
+            continue
+        return i
     for i in range(3, m - 4):
         pre = _window_median(vs, i - 5, i)
         post = _window_median(vs, i, i + 5)
@@ -99,10 +126,12 @@ def _find_onset(ts, vs):
                 1 for v in nxt if v >= 1.5 * baseline) < 5:
             continue
         onset = i
+        level = vs[i]
         while onset > 0:
             prev_v = vs[onset - 1]
             following = vs[onset - 1:onset + 2]
-            if prev_v >= 1.2 * baseline and _median(following) >= 1.2 * baseline:
+            if (prev_v >= 1.2 * baseline and prev_v >= 0.5 * level
+                    and _median(following) >= 1.2 * baseline):
                 onset -= 1
             else:
                 break
@@ -128,11 +157,18 @@ def _label_after_onset(vs, onset):
     if baseline <= 0:
         baseline = post[0]
     peak = max(post)
-    tail = _median(post[-5:]) if len(post) >= 5 else _median(post)
     elevated = sum(1 for v in post if v >= 2.0 * baseline)
-    if peak >= 2.0 * baseline and elevated >= 3 and tail <= 1.4 * baseline:
+    tail_sorted = sorted(post[-10:]) if len(post) >= 10 else sorted(post)
+    tail_low = _median(tail_sorted[:max(1, len(tail_sorted) // 2)])
+    if peak >= 2.0 * baseline and elevated >= 3 and tail_low <= 1.4 * baseline:
         return "spike_recovery"
+    third = max(3, len(post) // 3)
+    first_third = _median(post[:third])
+    last_third = _median(post[-third:])
+    if last_third >= 1.5 * baseline and last_third <= 1.25 * first_third:
+        return "step_stable"
     late = post[len(post) * 3 // 5:] if len(post) >= 5 else post
+    tail = _median(post[-5:]) if len(post) >= 5 else _median(post)
     if late and tail >= 1.5 * baseline:
         spread = (max(late) - min(late)) / max(_median(late), 1e-12)
         if spread <= 0.30:
