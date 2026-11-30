@@ -3,45 +3,47 @@
 Entry for the make.fun bounty "Vibration Trend Classification and
 Onset Estimation".  Only the Python 3.13 standard library is used.
 
-Usage (as run by the grader):
-    python3 -P -s main.py
-with MAKEFUN_INPUT_DIR pointing at a directory of ``*.in`` files and
-MAKEFUN_OUTPUT_DIR pointing at the directory for the matching ``*.out``
-files.  Each input file is one UTF-8 JSON line::
+Usage (as run by the grader): python3 -P -s main.py, with
+MAKEFUN_INPUT_DIR pointing at a directory of ``*.in`` files and
+MAKEFUN_OUTPUT_DIR at the directory for the matching ``*.out`` files.
+Each input is one UTF-8 JSON line {"timestamps": [...], "values": [...]}
+and each output is one JSON line {"label": ..., "onset_time": ...}.
 
-    {"timestamps": [...], "values": [...]}
-
-and each output file is one JSON line::
-
-    {"label": "...", "onset_time": <timestamp or null>}
-
-Method, from the bounty brief:
-  * Readings are sorted by timestamp.  A single reading that deviates
-    from both neighbours while the neighbours agree is a glitch and is
-    replaced by the neighbours' mean, so one bad point can never create
-    an onset or a spike.
-  * Low inactive readings (value < 1) are excluded from the active
-    series, unless that would leave too few readings, in which case all
-    readings are used (a low-baseline series must not be discarded).
-  * ``insufficient_data`` when there are fewer than 15 active readings,
-    or when the active readings span less than 14 days and no flat
-    (no-change) pattern is present, or when no onset can be confirmed.
-  * ``no_change`` when the active range is < 2, or <= 0.5% of the
-    maximum, or (for >= 5 readings) every step is <= 0.05 in absolute
-    value and the total range is < 10.
-  * An onset is the first index where the values start changing
-    consistently and substantially: either two consecutive steps in the
-    same direction, each >= 2% of the value before the step, or one
-    abrupt step of >= 10% after which the new level holds (a step
-    across an inactive period).  A change < 2% is a blip, not an onset.
-  * After the onset: if the values keep rising (allowing only tiny
-    <= 1% dips) and the final stretch is flat, the series moved to a
-    persistent higher plateau -> ``step_stable``; if they keep rising
-    to the end -> ``sustained_rise``; if they rise to a peak and then
-    fall back to near the pre-onset baseline (or lose at least half
-    of the rise) -> ``spike_recovery``.
-  * ``onset_time`` is the timestamp of the first changed (active)
-    reading; it is null for ``no_change`` and ``insufficient_data``.
+Method, from the bounty brief (RULES.txt):
+  * Values are positive amplitudes on very different scales, so every
+    threshold below is relative to the series' own baseline, never an
+    absolute amplitude.  A single reading that deviates from both
+    neighbours while the neighbours agree is a glitch and is replaced
+    by the neighbours' mean.
+  * Low inactive readings (value < 0.05) are excluded from the active
+    series, unless that would leave fewer than 15 readings, in which
+    case all readings are used.
+  * A change is confirmed only if there are at least 15 active
+    readings spanning at least 14 days overall, at least 6 strictly
+    before the onset spanning at least 10 days, and at least 7 at or
+    after the onset spanning at least 14 days.  Otherwise the answer
+    is ``insufficient_data``.  A change with no such confirmation, or
+    a series with too few active readings, is insufficient, not a
+    change and not ``no_change``.
+  * The onset is the first reading where a sustained upward shift
+    begins: the median of the next 5 active readings is at least 1.6x
+    the median of the previous 5, the shift persists for at least the
+    next 10 readings, and the level reached is at least 1.6x the
+    starting baseline.  The onset is then walked back to the first
+    reading at least 1.2x the baseline whose following readings stay
+    above 1.2x, so a gradual rise is dated at its start.
+  * A shift to a level that was already present at the start of the
+    series is a recurring operating level, not a change.
+  * After the onset: if the values rise to a peak at least 2x the
+    baseline and then fall back to within 1.4x of the baseline, the
+    label is ``spike_recovery``; if the values settle into a flat
+    plateau at least 1.5x the baseline, it is ``step_stable``;
+    otherwise the baseline keeps rising and it is
+    ``sustained_rise``.
+  * With no confirmed change and enough active readings, the label
+    is ``no_change`` (including negligible drift and recurring
+    levels).  ``onset_time`` is the timestamp of the first changed
+    (active) reading, and null for ``no_change``/``insufficient_data``.
 
 The program is deterministic: same input always gives same output.
 """
@@ -64,76 +66,81 @@ def _median(xs):
 
 
 def _remove_glitches(vs):
-    """Replace single-point deviations by the neighbours' mean."""
     out = list(vs)
     for i in range(1, len(vs) - 1):
         prev, cur, nxt = vs[i - 1], vs[i], vs[i + 1]
-        if abs(nxt - prev) <= 0.05 * max(abs(prev), 1e-9):
-            if (abs(cur - prev) > 0.10 * max(abs(prev), 1e-9)
-                    and abs(cur - nxt) > 0.10 * max(abs(nxt), 1e-9)):
-                out[i] = (prev + nxt) / 2.0
+        ref = (prev + nxt) / 2.0
+        if ref > 0 and abs(nxt - prev) <= 0.4 * max(abs(prev), abs(nxt), 1e-12):
+            if abs(cur - ref) > 0.8 * ref:
+                out[i] = ref
     return out
 
 
-def _find_onset(vs):
-    """Return the index of the first changed reading, or None."""
+def _window_median(vs, start, stop):
+    return _median(vs[max(0, start):stop])
+
+
+def _find_onset(ts, vs):
     m = len(vs)
-    for i in range(1, m - 1):
-        prev, cur, nxt = vs[i - 1], vs[i], vs[i + 1]
-        if cur == prev:
+    if m < 15:
+        return None
+    baseline = _median(vs[:5])
+    if baseline <= 0:
+        return None
+    for i in range(3, m - 4):
+        pre = _window_median(vs, i - 5, i)
+        post = _window_median(vs, i, i + 5)
+        if pre <= 0 or post < 1.6 * pre or post < 1.6 * baseline:
             continue
-        jump = cur - prev
-        # Abrupt step that then holds its new level.
-        if abs(jump) >= 0.10 * max(abs(prev), 1e-9):
-            if abs(nxt - cur) <= 0.05 * max(abs(cur), 1e-9):
-                return i
-        # Two consecutive steps, same direction, each >= 2%.
-        d1 = vs[i] - vs[i - 1]
-        d2 = vs[i + 1] - vs[i]
-        if d1 == 0 or d2 == 0 or (d1 > 0) != (d2 > 0):
+        nxt = vs[i:i + 10]
+        if len(nxt) < 5:
             continue
-        if (abs(d1) >= 0.02 * max(abs(vs[i - 1]), 1e-9)
-                and abs(d2) >= 0.02 * max(abs(vs[i]), 1e-9)):
-            return i
+        if _median(nxt) < 1.3 * baseline and sum(
+                1 for v in nxt if v >= 1.5 * baseline) < 5:
+            continue
+        onset = i
+        while onset > 0:
+            prev_v = vs[onset - 1]
+            following = vs[onset - 1:onset + 2]
+            if prev_v >= 1.2 * baseline and _median(following) >= 1.2 * baseline:
+                onset -= 1
+            else:
+                break
+        return onset
     return None
 
 
+def _confirmed(ts, vs, onset):
+    m = len(vs)
+    if m < 15 or ts[-1] - ts[0] < 14:
+        return False
+    if onset < 6 or ts[onset - 1] - ts[0] < 10:
+        return False
+    if m - onset < 7 or ts[-1] - ts[onset] < 14:
+        return False
+    return True
+
+
 def _label_after_onset(vs, onset):
-    """Classify the shape of the series after the onset."""
     post = vs[onset:]
     pre = vs[:onset]
     baseline = _median(pre) if pre else post[0]
     if baseline <= 0:
         baseline = post[0]
     peak = max(post)
-    rise = peak - baseline
-    nondec = True
-    for i in range(1, len(post)):
-        if post[i] < post[i - 1] - 0.01 * max(abs(post[i - 1]), 1e-9):
-            nondec = False
-            break
-    if nondec:
-        final = post[-1]
-        j = len(post) - 1
-        while j > 0 and abs(post[j - 1] - final) <= 0.02 * max(abs(final), 1e-9):
-            j -= 1
-        flat_len = len(post) - j
-        if (flat_len >= 3 and flat_len >= 0.30 * len(post)
-                and final >= baseline * 1.10):
+    tail = _median(post[-5:]) if len(post) >= 5 else _median(post)
+    elevated = sum(1 for v in post if v >= 2.0 * baseline)
+    if peak >= 2.0 * baseline and elevated >= 3 and tail <= 1.4 * baseline:
+        return "spike_recovery"
+    late = post[len(post) * 3 // 5:] if len(post) >= 5 else post
+    if late and tail >= 1.5 * baseline:
+        spread = (max(late) - min(late)) / max(_median(late), 1e-12)
+        if spread <= 0.30:
             return "step_stable"
-        return "sustained_rise"
-    tail = post[-3:] if len(post) >= 3 else post
-    tail_med = _median(tail)
-    if rise > 0 and (abs(tail_med - baseline) <= 0.30 * max(abs(baseline), 1e-9)
-                     or tail_med <= baseline + 0.20 * rise):
-        return "spike_recovery"
-    if rise > 0 and (peak - tail_med) >= 0.5 * rise:
-        return "spike_recovery"
     return "sustained_rise"
 
 
 def classify(timestamps, values):
-    """Return (label, onset_time) for one series."""
     if len(values) < 4 or len(timestamps) < 4:
         return "insufficient_data", None
     n = min(len(timestamps), len(values))
@@ -141,28 +148,24 @@ def classify(timestamps, values):
     orig_ts = [p[0] for p in pairs]
     vs = _remove_glitches([float(p[1]) for p in pairs])
     ts = [float(p[0]) for p in pairs]
-    active = [i for i, v in enumerate(vs) if v >= 1.0]
-    if len(active) >= 15 or (len(active) >= 4 and _median(vs) >= 1.0):
-        idx = active
-    else:
-        idx = list(range(n))
+    active = [i for i, v in enumerate(vs) if v >= 0.05]
+    idx = active if len(active) >= 15 else list(range(n))
     a_vs = [vs[i] for i in idx]
     a_ts = [ts[i] for i in idx]
     a_orig = [orig_ts[i] for i in idx]
     m = len(a_vs)
     if m < 15:
         return "insufficient_data", None
-    lo, hi = min(a_vs), max(a_vs)
-    rng = hi - lo
-    if rng < 2 or rng <= 0.005 * hi:
-        return "no_change", None
-    if m >= 5 and rng < 10:
-        if all(abs(a_vs[i + 1] - a_vs[i]) <= 0.05 for i in range(m - 1)):
+    onset = _find_onset(a_ts, a_vs)
+    if onset is None:
+        if a_ts[-1] - a_ts[0] >= 14:
             return "no_change", None
-    if a_ts[-1] - a_ts[0] < 14:
         return "insufficient_data", None
-    onset = _find_onset(a_vs)
-    if onset is None or m - onset < 3:
+    early = _median(a_vs[:max(5, m // 4)])
+    late_level = _median(a_vs[onset:])
+    if early > 0 and abs(late_level - early) <= 0.4 * early:
+        return "no_change", None
+    if not _confirmed(a_ts, a_vs, onset):
         return "insufficient_data", None
     label = _label_after_onset(a_vs, onset)
     return label, a_orig[onset]
